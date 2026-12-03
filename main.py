@@ -182,8 +182,8 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Void Shutdown")
-        self.resize(1080, 745)
-        self.setMinimumSize(860, 640)
+        self.resize(1120, 870)
+        self.setMinimumSize(900, 820)
         self.setStyleSheet(STYLE)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.settings = QSettings("Void", "Void Shutdown")
@@ -317,6 +317,19 @@ class Window(QMainWindow):
         self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.anim.valueChanged.connect(lambda v: self.bar.setValue(int(v)))
 
+        metrics = QHBoxLayout()
+        self.metric_labels = []
+        for title in ("СКОРОСТЬ STEAM", "АКТИВНЫЕ ИГРЫ", "РЕЖИМ"):
+            frame = QFrame(objectName="card")
+            layout = QVBoxLayout(frame)
+            layout.setContentsMargins(15, 10, 15, 10)
+            layout.addWidget(self.text(title, "accent"))
+            value = self.text("—", "title")
+            layout.addWidget(value)
+            self.metric_labels.append(value)
+            metrics.addWidget(frame, 1)
+        overview.addLayout(metrics)
+        self.previous_sample = None
         controls = self.newcard(overview, "Действие после установки")
         controls.addWidget(self.text("ДЕЙСТВИЕ", "accent"))
         self.action = QComboBox()
@@ -404,6 +417,11 @@ class Window(QMainWindow):
             button = QPushButton(title)
             button.clicked.connect(lambda checked=False, u=url: __import__("webbrowser").open(u))
             project.addWidget(button)
+        support = self.newcard(info, "Поблагодарить автора")
+        support.addWidget(self.text("Поддержи развитие проекта: предложи улучшение, сообщи об ошибке или поставь звезду на GitHub."))
+        star = QPushButton("Открыть проект на GitHub")
+        star.clicked.connect(lambda: __import__("webbrowser").open("https://github.com/Kalpak778/Void-Shutdown"))
+        support.addWidget(star)
         info.addStretch()
         self.show_page(0)
 
@@ -483,6 +501,9 @@ class Window(QMainWindow):
         self.deadline = None
         self.armed = False
         self.start.setEnabled(True)
+        self.previous_sample = None
+        for label in self.metric_labels:
+            label.setText("—")
         self.status.setText("Мониторинг остановлен")
         self.log_event("Задача остановлена")
 
@@ -561,6 +582,18 @@ class Window(QMainWindow):
         observed = [g for g in games if g.key in self.guard.observed]
         uncertain = [g for g in games if g.state == "uncertain"]
         selected = (active or observed or uncertain or [None])[0]
+        self.metric_labels[1].setText(str(len(active)))
+        self.metric_labels[2].setText("Тест" if self.test_mode else "Активен")
+        sample = None
+        if selected and selected.state == "active":
+            match = re.search(r"Загрузка: (\d+) / (\d+)", selected.detail)
+            if match:
+                sample = (selected.key, int(match.group(1)), now)
+        speed = None
+        if sample and self.previous_sample and sample[0] == self.previous_sample[0] and now > self.previous_sample[2]:
+            speed = max(0, (sample[1] - self.previous_sample[1]) / (now - self.previous_sample[2]))
+        self.previous_sample = sample
+        self.metric_labels[0].setText("—" if speed is None else f"≈ {speed:.1f} МБ/с")
         self.game.setText(selected.name if selected else "Ожидание активной загрузки")
         self.detail.setText(selected.detail if selected else "Нет обнаруженной установки")
         self.display_progress(selected.progress if selected else None)
