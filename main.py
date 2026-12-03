@@ -211,6 +211,7 @@ class Window(QMainWindow):
         self.setMinimumSize(850, 620)
         self.setStyleSheet(STYLE)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+        self.setWindowIcon(nav_icon(1))
         self.settings = QSettings("Void", "Void Shutdown")
         self.active = False
         self.mode = None
@@ -292,6 +293,8 @@ class Window(QMainWindow):
         for old, new in palettes.get(name, {}).items():
             style = style.replace(old, new)
         self.setStyleSheet(style)
+        for i, button in enumerate(self.nav):
+            button.setIcon(nav_icon(i, "#6244ac" if name == "Light" else "#a99bcf"))
         self.settings.setValue("theme", name)
 
     def text(self, value, kind="muted"):
@@ -560,12 +563,18 @@ class Window(QMainWindow):
         for i, button in enumerate(self.nav):
             button.setChecked(i == index)
         if hasattr(self, "motion") and not self.motion.isChecked():
+            if self.pages.currentWidget().graphicsEffect() is not None:
+                self.pages.currentWidget().graphicsEffect().setOpacity(1.0)
             return
         if hasattr(self, "fade"):
             self.fade.stop()
+            previous = getattr(self, "_fade_widget", None)
+            if previous is not None and previous.graphicsEffect() is not None:
+                previous.graphicsEffect().setOpacity(1.0)
         widget = self.pages.currentWidget()
         effect = QGraphicsOpacityEffect(widget)
         widget.setGraphicsEffect(effect)
+        self._fade_widget = widget
         self.fade = QPropertyAnimation(effect, b"opacity", self)
         self.fade.setDuration(330)
         self.fade.setStartValue(0.15)
