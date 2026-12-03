@@ -1,0 +1,564 @@
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import psutil
+from PySide6.QtCore import QThread, Signal, QTimer, QVariantAnimation, QEasingCurve, QPropertyAnimation, QSettings, Qt
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
+    QLabel, QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QSpinBox, QStackedWidget, QSystemTrayIcon, QMenu, QVBoxLayout, QWidget
+)
+
+ACTIONS = ("Выключить ПК", "Перезагрузить", "Сон", "Гибернация", "Уведомление")
+KV = re.compile(r'^\s*"([^"\n]+)"\s+"([^"\n]*)"', re.MULTILINE)
+PATHS = re.compile(r'"path"\s+"([^"\n]+)"')
+
+
+@dataclass(frozen=True)
+class Game:
+    key: str
+    name: str
+    state: str
+    progress: float | None = None
+    detail: str = ""
+
+
+class CompletionGuard:
+    def __init__(self, seconds=90):
+        self.seconds = seconds
+        self.observed = set()
+        self.since = None
+
+    def update(self, games, running, now):
+        games = {g.key: g for g in games}
+        if not running:
+            self.since = None
+            return False
+        for g in games.values():
+            if g.state == "active":
+                self.observed.add(g.key)
+        if (not self.observed or not games
+            or any(g.state != "complete" for g in games.values())
+            or any(k not in games for k in self.observed)):
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = now
+        return now - self.since >= self.seconds
+
+
+def steam_root():
+    if os.name != "nt":
+        raise RuntimeError("Для мониторинга Steam нужна Windows")
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+        return Path(winreg.QueryValueEx(key, "SteamPath")[0])
+
+
+def scan_steam(root):
+    roots = {root}
+    config = root / "steamapps" / "libraryfolders.vdf"
+    if config.exists():
+        for path in PATHS.findall(config.read_text(encoding="utf-8-sig", errors="replace")):
+            roots.add(Path(path.replace("\\\\", "\\")))
+    games = []
+    for folder in roots:
+        apps = folder / "steamapps"
+        if not apps.is_dir():
+            raise OSError("Библиотека Steam недоступна: " + str(apps))
+        for manifest in apps.glob("appmanifest_*.acf"):
+            data = dict(KV.findall(manifest.read_text(encoding="utf-8-sig", errors="replace")))
+            if "appid" not in data or "StateFlags" not in data:
+                raise ValueError("Steam обновляет манифест: " + manifest.name)
+            def n(key):
+                return int(data.get(key, "0"))
+            flags = n("StateFlags")
+            total, done = n("BytesToDownload"), n("BytesDownloaded")
+            stage, staged = n("BytesToStage"), n("BytesStaged")
+            staging = apps / "downloading" / data["appid"]
+            complete = flags == 4 and done >= total and staged >= stage and not staging.exists()
+            if complete:
+                state = "complete"
+            elif flags & (16 | 32 | 128 | 256 | 512 | 1024 | 2048 | 65536 |
+                          131072 | 262144 | 524288 | 1048576):
+                state = "active"
+            else:
+                state = "uncertain"  # paused, queued, incomplete: never trigger
+            progress = round(done / total * 100, 1) if total else None
+            detail = ("Загрузка: %.0f / %.0f МБ  ·  Подготовка: %.0f / %.0f МБ"
+                      % (done / 1048576, total / 1048576, staged / 1048576, stage / 1048576))
+            games.append(Game(str(manifest), data.get("name", data["appid"]), state, progress, detail))
+    return games
+
+
+def steam_running():
+    for p in psutil.process_iter(["name"]):
+        try:
+            if (p.info.get("name") or "").lower() == "steam.exe":
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return False
+
+
+def power(action, dry):
+    if dry:
+        return "Тест завершён — компьютер не выключался"
+    if action == "Уведомление":
+        return "Задача выполнена"
+    if os.name != "nt":
+        raise RuntimeError("Windows required")
+    if action == "Выключить ПК":
+        subprocess.run(["shutdown.exe", "/s", "/t", "0"], check=True)
+    elif action == "Перезагрузить":
+        subprocess.run(["shutdown.exe", "/r", "/t", "0"], check=True)
+    elif action == "Гибернация":
+        subprocess.run(["shutdown.exe", "/h"], check=True)
+    elif action == "Сон":
+        if not ctypes.windll.powrprof.SetSuspendState(False, False, False):
+            raise OSError("Сон недоступен в настройках Windows")
+    else:
+        raise ValueError(action)
+    return "Команда отправлена Windows"
+
+
+class ScanWorker(QThread):
+    completed = Signal(object, bool, object)
+
+    def __init__(self, root, parent=None):
+        super().__init__(parent)
+        self.root = root
+
+    def run(self):
+        try:
+            self.completed.emit(scan_steam(self.root), steam_running(), None)
+        except Exception as e:
+            self.completed.emit([], False, str(e))
+
+
+STYLE = """
+QWidget, QMainWindow { background:#0e1019; color:#f1efff; font-family:'Segoe UI'; font-size:14px; }
+QLabel { background:transparent; }
+QFrame#sidebar { background:#151927; border:1px solid #252b40; border-radius:21px; }
+QFrame#card { background:#1a1d2d; border:1px solid #2b3048; border-radius:20px; }
+QLabel#brand { font-size:22px; font-weight:800; color:#d1c0ff; }
+QLabel#heading { font-size:30px; font-weight:750; color:white; }
+QLabel#title { font-size:19px; font-weight:700; color:white; }
+QLabel#muted { color:#929ab7; font-size:13px; }
+QLabel#accent { color:#b39aff; font-size:12px; font-weight:700; }
+QLabel#percentage { font-size:45px; font-weight:800; color:#c1aaff; }
+QPushButton { background:#272c40; color:#eeeaff; border:1px solid #3a3e55; border-radius:12px; padding:12px; font-weight:600; }
+QPushButton:hover { background:#383e58; border-color:#6c5d91; }
+QPushButton:pressed { background:#4e4269; }
+QPushButton#primary { background:#7959d9; border:1px solid #a084f9; color:white; }
+QPushButton#primary:hover { background:#906bf0; }
+QPushButton#nav { background:transparent; border:0; padding:13px; text-align:left; color:#9da4c2; }
+QPushButton#nav:hover { background:#252b42; color:white; }
+QPushButton#nav:checked { color:#dccbff; background:#352947; border:1px solid #584473; }
+QPushButton:disabled { color:#747c93; background:#242839; }
+QComboBox, QSpinBox { background:#272c40; border:1px solid #434a66; border-radius:11px; padding:9px; min-height:27px; }
+QComboBox QAbstractItemView { background:#252a3e; color:white; selection-background-color:#7453d1; }
+QProgressBar { border:0; border-radius:5px; background:#33374e; max-height:10px; }
+QProgressBar::chunk { background:#a68bff; border-radius:5px; }
+QCheckBox { spacing:10px; }
+QCheckBox::indicator { width:18px; height:18px; border:1px solid #6d7392; border-radius:5px; background:#252a3e; }
+QCheckBox::indicator:checked { background:#9d7dff; }
+QListWidget { background:#1a1d2d; border:1px solid #2b3048; border-radius:18px; padding:12px; }
+QListWidget::item { padding:8px; }
+"""
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Void Shutdown")
+        self.resize(1080, 745)
+        self.setMinimumSize(860, 640)
+        self.setStyleSheet(STYLE)
+        self.settings = QSettings("Void", "Void Shutdown")
+        self.active = False
+        self.mode = None
+        self.deadline = None
+        self.armed = False
+        self.worker = None
+        self.generation = 0
+        self.next_poll = 0
+        self.test_mode = True
+        self._exiting = False
+        self.last_error = ""
+        self.build_ui()
+        self.build_tray()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(250)
+        self.log_event("Программа запущена. Тестовый режим включён.")
+
+    def text(self, value, kind="muted"):
+        label = QLabel(value)
+        label.setObjectName(kind)
+        label.setWordWrap(True)
+        return label
+
+    def newpage(self, title, subtitle):
+        p = QWidget()
+        layout = QVBoxLayout(p)
+        layout.setContentsMargins(0, 3, 8, 7)
+        layout.setSpacing(17)
+        layout.addWidget(self.text(title, "heading"))
+        layout.addWidget(self.text(subtitle))
+        self.pages.addWidget(p)
+        return layout
+
+    def newcard(self, parent, heading=None):
+        card = QFrame(objectName="card")
+        content = QVBoxLayout(card)
+        content.setContentsMargins(24, 21, 24, 23)
+        content.setSpacing(13)
+        if heading:
+            content.addWidget(self.text(heading, "title"))
+        parent.addWidget(card)
+        return content
+
+    def build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        horizontal = QHBoxLayout(root)
+        horizontal.setContentsMargins(20, 20, 20, 20)
+        horizontal.setSpacing(22)
+        sidebar = QFrame(objectName="sidebar")
+        sidebar.setFixedWidth(218)
+        s = QVBoxLayout(sidebar)
+        s.setContentsMargins(17, 23, 17, 18)
+        s.setSpacing(8)
+        s.addWidget(self.text("◈ VOID", "brand"))
+        s.addWidget(self.text("S H U T D O W N", "accent"))
+        s.addSpacing(30)
+        self.pages = QStackedWidget()
+        self.nav = []
+        for index, title in enumerate(("▦  Обзор", "◷  Таймер", "≡  Активность", "⚙  Настройки", "ⓘ  О приложении")):
+            button = QPushButton(title, objectName="nav")
+            button.setCheckable(True)
+            button.clicked.connect(lambda checked=False, i=index: self.show_page(i))
+            s.addWidget(button)
+            self.nav.append(button)
+        s.addStretch()
+        s.addWidget(self.text("●  LOCAL  ·  WINDOWS", "accent"))
+        s.addWidget(self.text("v1.0  ·  STEAM BETA"))
+        horizontal.addWidget(sidebar)
+        horizontal.addWidget(self.pages, 1)
+
+        overview = self.newpage("Мониторинг загрузок", "Устанавливай игры ночью без лишней работы компьютера")
+        card = self.newcard(overview)
+        card.addWidget(self.text("STEAM  /  МОНИТОРИНГ ИГР", "accent"))
+        self.status = self.text("Готов к работе", "title")
+        card.addWidget(self.status)
+        self.game = self.text("Начни установку игры в Steam, затем включи мониторинг")
+        card.addWidget(self.game)
+        self.percent = self.text("—", "percentage")
+        card.addWidget(self.percent)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        card.addWidget(self.bar)
+        self.detail = self.text("Процент — скачивание, не полная установка")
+        card.addWidget(self.detail)
+        self.anim = QVariantAnimation(self)
+        self.anim.setDuration(480)
+        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.anim.valueChanged.connect(lambda v: self.bar.setValue(int(v)))
+
+        controls = self.newcard(overview, "Действие после установки")
+        controls.addWidget(self.text("ДЕЙСТВИЕ", "accent"))
+        self.action = QComboBox()
+        self.action.addItems(ACTIONS)
+        self.action.setCurrentText(str(self.settings.value("action", ACTIONS[0])))
+        controls.addWidget(self.action)
+        controls.addWidget(self.text("ЗАДЕРЖКА ПОСЛЕ ЗАВЕРШЕНИЯ (СЕК)", "accent"))
+        self.delay = QSpinBox()
+        self.delay.setRange(15, 3600)
+        self.delay.setValue(int(self.settings.value("delay", 60)))
+        controls.addWidget(self.delay)
+        self.dry = QCheckBox("Тестовый режим: не выключать ПК")
+        self.dry.setChecked(True)
+        controls.addWidget(self.dry)
+        row = QHBoxLayout()
+        self.start = QPushButton("▶  Мониторить Steam", objectName="primary")
+        self.start.clicked.connect(self.start_steam)
+        row.addWidget(self.start, 2)
+        cancel = QPushButton("Отменить")
+        cancel.clicked.connect(self.cancel)
+        row.addWidget(cancel, 1)
+        overview.addLayout(row)
+        overview.addStretch()
+
+        timer_page = self.newpage("Таймер", "Выполни действие через указанное время")
+        c = self.newcard(timer_page, "Ручное завершение работы")
+        self.minutes = QSpinBox()
+        self.minutes.setRange(1, 10080)
+        self.minutes.setValue(60)
+        self.minutes.setSuffix(" мин")
+        c.addWidget(self.minutes)
+        b = QPushButton("▶  Запустить таймер", objectName="primary")
+        b.clicked.connect(self.start_timer)
+        c.addWidget(b)
+        b = QPushButton("Отменить")
+        b.clicked.connect(self.cancel)
+        c.addWidget(b)
+        c.addWidget(self.text("Действие и тестовый режим выбираются на главной странице."))
+        timer_page.addStretch()
+
+        activity = self.newpage("Активность", "События текущего сеанса")
+        self.events = QListWidget()
+        activity.addWidget(self.events, 1)
+
+        prefs = self.newpage("Настройки", "Дополнительные меры безопасности")
+        c = self.newcard(prefs, "Подтверждение окончания установки")
+        c.addWidget(self.text("ПЕРИОД ПРОВЕРКИ (СЕК)", "accent"))
+        self.confirm = QSpinBox()
+        self.confirm.setRange(30, 600)
+        self.confirm.setValue(int(self.settings.value("confirm", 90)))
+        c.addWidget(self.confirm)
+        c.addWidget(self.text("При паузе, ошибке, закрытии Steam или непонятном состоянии выключение блокируется."))
+        c.addWidget(self.text("Тестовый режим включается заново при каждом запуске."))
+        prefs.addStretch()
+
+        info = self.newpage("О приложении", "Void Shutdown 1.0")
+        c = self.newcard(info, "Локальное приложение")
+        c.addWidget(self.text("Прогресс определяется по манифестам Steam. Это экспериментальный метод, а не официальный API Steam."))
+        c.addWidget(self.text("Другие игровые лаунчеры пока не поддерживаются. Перед включением выключения проверь работу с реальной загрузкой."))
+        info.addStretch()
+        self.show_page(0)
+
+    def build_tray(self):
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        pixmap = QPixmap(64, 64)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#c2afff"), 6))
+        painter.drawArc(12, 12, 40, 40, 50 * 16, 260 * 16)
+        painter.drawLine(32, 7, 32, 31)
+        painter.end()
+        self.tray = QSystemTrayIcon(QIcon(pixmap), self)
+        menu = QMenu()
+        open_action = QAction("Открыть", self)
+        open_action.triggered.connect(self.restore)
+        menu.addAction(open_action)
+        stop_action = QAction("Отменить мониторинг", self)
+        stop_action.triggered.connect(self.cancel)
+        menu.addAction(stop_action)
+        exit_action = QAction("Выход", self)
+        exit_action.triggered.connect(self.quit)
+        menu.addAction(exit_action)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(lambda reason: self.restore() if reason == QSystemTrayIcon.ActivationReason.DoubleClick else None)
+        self.tray.show()
+
+    def restore(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def notify(self, msg):
+        if self.tray:
+            self.tray.showMessage("Void Shutdown", msg)
+
+    def show_page(self, index):
+        self.pages.setCurrentIndex(index)
+        for i, button in enumerate(self.nav):
+            button.setChecked(i == index)
+        widget = self.pages.currentWidget()
+        effect = QGraphicsOpacityEffect(widget)
+        widget.setGraphicsEffect(effect)
+        self.fade = QPropertyAnimation(effect, b"opacity", self)
+        self.fade.setDuration(250)
+        self.fade.setStartValue(0.4)
+        self.fade.setEndValue(1.0)
+        self.fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.fade.start()
+
+    def log_event(self, message):
+        self.events.insertItem(0, time.strftime("%H:%M:%S") + "   " + message)
+        if self.events.count() > 300:
+            self.events.takeItem(self.events.count() - 1)
+
+    def display_progress(self, pct):
+        self.anim.stop()
+        self.percent.setText("—" if pct is None else f"{pct:.1f}%")
+        self.anim.setStartValue(self.bar.value())
+        self.anim.setEndValue(int(10 * (pct or 0)))
+        self.anim.start()
+
+    def cancel(self):
+        self.active = False
+        self.generation += 1
+        self.mode = None
+        self.deadline = None
+        self.armed = False
+        self.start.setEnabled(True)
+        self.status.setText("Мониторинг остановлен")
+        self.log_event("Задача остановлена")
+
+    def prepare(self, mode):
+        if not self.dry.isChecked():
+            confirm = QMessageBox.question(
+                self, "Внимание", "Тестовый режим выключен. Разрешить реальное действие питания после завершения? Сохрани документы.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if confirm != QMessageBox.StandardButton.Yes:
+                return False
+        self.cancel()
+        self.active = True
+        self.mode = mode
+        self.chosen = self.action.currentText()
+        self.test_mode = self.dry.isChecked()
+        self.start.setEnabled(False)
+        self.show_page(0)
+        return True
+
+    def start_steam(self):
+        try:
+            root = steam_root()
+            if not (root / "steamapps").is_dir():
+                raise OSError("Папка Steam/steamapps не найдена")
+        except Exception as exc:
+            QMessageBox.warning(self, "Steam", str(exc))
+            return
+        if self.prepare("steam"):
+            self.root = root
+            self.guard = CompletionGuard(self.confirm.value())
+            self.next_poll = 0
+            self.status.setText("Ищу активные установки")
+            self.log_event("Запущен мониторинг Steam")
+            self.notify("Мониторинг запущен")
+
+    def start_timer(self):
+        if self.prepare("timer"):
+            self.deadline = time.monotonic() + 60 * self.minutes.value()
+            self.armed = True
+            self.log_event("Запущен ручной таймер")
+
+    def poll(self):
+        if self.worker and self.worker.isRunning():
+            return
+        worker = ScanWorker(self.root, self)
+        self.worker = worker
+        generation = self.generation
+        worker.completed.connect(lambda games, running, err, gen=generation: self.received(games, running, err, gen))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        self.next_poll = time.monotonic() + 2.5
+
+    def received(self, games, running, err, generation):
+        if generation != self.generation or not self.active or self.mode != "steam":
+            return
+        now = time.monotonic()
+        if err:
+            self.guard.since = None
+            self.deadline = None
+            self.armed = False
+            self.status.setText("Ошибка проверки — действие заблокировано")
+            self.game.setText(str(err))
+            if err != self.last_error:
+                self.log_event("Ошибка: " + str(err))
+                self.last_error = err
+            return
+        completed = self.guard.update(games, running, now)
+        active = [g for g in games if g.state == "active"]
+        observed = [g for g in games if g.key in self.guard.observed]
+        uncertain = [g for g in games if g.state == "uncertain"]
+        selected = (active or observed or uncertain or [None])[0]
+        self.game.setText(selected.name if selected else "Ожидание активной загрузки")
+        self.detail.setText(selected.detail if selected else "Нет обнаруженной установки")
+        self.display_progress(selected.progress if selected else None)
+        if not running:
+            self.status.setText("Steam закрыт — выключение заблокировано")
+        elif active:
+            self.status.setText(f"Идёт загрузка / установка · {len(active)}")
+        elif uncertain:
+            self.status.setText("Пауза или неизвестный статус — ожидание")
+        elif observed:
+            self.status.setText("Подтверждение завершения")
+        else:
+            self.status.setText("Ожидание начала установки")
+        if not completed:
+            if self.armed:
+                self.log_event("Завершение сброшено из-за изменения состояния")
+            self.armed = False
+            self.deadline = None
+        elif not self.armed:
+            self.armed = True
+            self.deadline = now + self.delay.value()
+            self.log_event("Завершение подтверждено. Начат обратный отсчёт.")
+            self.notify("Игра установлена. Выключение можно отменить.")
+
+    def tick(self):
+        if not self.active:
+            return
+        now = time.monotonic()
+        if self.mode == "steam" and now >= self.next_poll:
+            self.poll()
+        if self.deadline is not None:
+            seconds = max(0, int(self.deadline - now + 0.99))
+            self.status.setText(f"До действия: {seconds} сек. · Можно отменить")
+            if seconds == 0 and self.armed:
+                self.finish()
+
+    def finish(self):
+        action, dry = self.chosen, self.test_mode
+        self.cancel()
+        try:
+            msg = power(action, dry)
+            self.status.setText(msg)
+            self.log_event(msg)
+            self.notify(msg)
+            if dry or action == "Уведомление":
+                QMessageBox.information(self, "Void Shutdown", msg)
+        except Exception as err:
+            QMessageBox.warning(self, "Ошибка питания", str(err))
+            self.log_event("Ошибка питания: " + str(err))
+
+    def closeEvent(self, event):
+        if self._exiting:
+            self.save()
+            if self.tray:
+                self.tray.hide()
+            event.accept()
+        elif self.active and self.tray:
+            event.ignore()
+            self.hide()
+            self.notify("Мониторинг продолжает работать в трее")
+        else:
+            self.save()
+            if self.tray:
+                self.tray.hide()
+            event.accept()
+
+    def save(self):
+        self.settings.setValue("action", self.action.currentText())
+        self.settings.setValue("delay", self.delay.value())
+        self.settings.setValue("confirm", self.confirm.value())
+
+    def quit(self):
+        self._exiting = True
+        self.cancel()
+        self.close()
+        QApplication.quit()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setApplicationName("Void Shutdown")
+    window = Window()
+    window.show()
+    sys.exit(app.exec())
