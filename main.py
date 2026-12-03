@@ -146,6 +146,9 @@ class ScanWorker(QThread):
 STYLE = """
 QWidget, QMainWindow { background:#0e1019; color:#f1efff; font-family:'Segoe UI'; font-size:14px; }
 QLabel { background:transparent; }
+QFrame#titlebar { background:#0e1019; border-bottom:1px solid #2b3048; }
+QPushButton#windowButton { padding:0; border:0; background:transparent; font-size:18px; }
+QPushButton#windowButton:hover { background:#383e58; }
 QFrame#sidebar { background:#151927; border:1px solid #252b40; border-radius:21px; }
 QFrame#card { background:#1a1d2d; border:1px solid #2b3048; border-radius:20px; }
 QLabel#brand { font-size:22px; font-weight:800; color:#d1c0ff; }
@@ -182,6 +185,7 @@ class Window(QMainWindow):
         self.resize(1080, 745)
         self.setMinimumSize(860, 640)
         self.setStyleSheet(STYLE)
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.settings = QSettings("Void", "Void Shutdown")
         self.active = False
         self.mode = None
@@ -199,6 +203,27 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(250)
         self.log_event("Программа запущена. Тестовый режим включён.")
+
+    def toggle_max(self):
+        self.showNormal() if self.isMaximized() else self.showMaximized()
+
+    def drag_window(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.windowHandle():
+            self.windowHandle().startSystemMove()
+
+    def apply_theme(self, name):
+        palettes = {
+            "Midnight": {},
+            "AMOLED": {"#0e1019":"#080808","#151927":"#101010","#1a1d2d":"#151515","#272c40":"#222222"},
+            "Dark": {"#0e1019":"#17191c","#151927":"#202328","#1a1d2d":"#25282e","#272c40":"#30343a"},
+            "Purple": {"#0e1019":"#1b1428","#151927":"#251a35","#1a1d2d":"#30213f","#272c40":"#403050"},
+            "Light": {"#0e1019":"#f4f5fa","#151927":"#e8eaf2","#1a1d2d":"#ffffff","#272c40":"#e1e4ef","#f1efff":"#202438","white":"#202438","#929ab7":"#505b75","#eeeaff":"#202438","#9da4c2":"#46516c","#d1c0ff":"#6244ac","#b39aff":"#6244ac","#c1aaff":"#6244ac","#dccbff":"#ffffff"}
+        }
+        style = STYLE
+        for old, new in palettes.get(name, {}).items():
+            style = style.replace(old, new)
+        self.setStyleSheet(style)
+        self.settings.setValue("theme", name)
 
     def text(self, value, kind="muted"):
         label = QLabel(value)
@@ -229,7 +254,25 @@ class Window(QMainWindow):
     def build_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
-        horizontal = QHBoxLayout(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(1, 1, 1, 1)
+        outer.setSpacing(0)
+        titlebar = QFrame(objectName='titlebar')
+        top = QHBoxLayout(titlebar)
+        top.setContentsMargins(18, 4, 6, 4)
+        top.addWidget(self.text('VOID / Shutdown', 'accent'))
+        top.addStretch()
+        for label, callback in [('—', self.showMinimized), ('□', self.toggle_max), ('×', self.close)]:
+            b = QPushButton(label, objectName='windowButton')
+            b.setFixedSize(40, 32)
+            b.clicked.connect(callback)
+            top.addWidget(b)
+        titlebar.mousePressEvent = self.drag_window
+        titlebar.mouseDoubleClickEvent = lambda event: self.toggle_max()
+        outer.addWidget(titlebar)
+        body = QWidget()
+        outer.addWidget(body, 1)
+        horizontal = QHBoxLayout(body)
         horizontal.setContentsMargins(20, 20, 20, 20)
         horizontal.setSpacing(22)
         sidebar = QFrame(objectName="sidebar")
@@ -250,7 +293,7 @@ class Window(QMainWindow):
             self.nav.append(button)
         s.addStretch()
         s.addWidget(self.text("●  LOCAL  ·  WINDOWS", "accent"))
-        s.addWidget(self.text("v1.0  ·  STEAM BETA"))
+        s.addWidget(self.text("v1.1  ·  STEAM BETA"))
         horizontal.addWidget(sidebar)
         horizontal.addWidget(self.pages, 1)
 
@@ -327,12 +370,40 @@ class Window(QMainWindow):
         c.addWidget(self.confirm)
         c.addWidget(self.text("При паузе, ошибке, закрытии Steam или непонятном состоянии выключение блокируется."))
         c.addWidget(self.text("Тестовый режим включается заново при каждом запуске."))
+        appearance = self.newcard(prefs, "Оформление и поведение")
+        self.theme = QComboBox()
+        self.theme.addItems(["Midnight", "AMOLED", "Dark", "Purple", "Light"])
+        self.theme.setCurrentText(str(self.settings.value("theme", "Midnight")))
+        appearance.addWidget(self.theme)
+        self.theme.currentTextChanged.connect(self.apply_theme)
+        self.apply_theme(self.theme.currentText())
+        self.motion = QCheckBox("Анимации интерфейса")
+        self.notifications = QCheckBox("Уведомления Windows")
+        self.minimize_tray = QCheckBox("Сворачивать в трей при закрытии")
+        for key, control in [("motion", self.motion), ("notifications", self.notifications), ("tray", self.minimize_tray)]:
+            control.setChecked(self.settings.value(key, True, type=bool))
+            control.toggled.connect(lambda value, k=key: self.settings.setValue(k, value))
+            appearance.addWidget(control)
+        self.interval = QSpinBox()
+        self.interval.setRange(2, 15)
+        self.interval.setSuffix(" сек")
+        self.interval.setValue(self.settings.value("interval", 3, type=int))
+        self.interval.valueChanged.connect(lambda v: self.settings.setValue("interval", v))
+        appearance.addWidget(self.text("Интервал мониторинга"))
+        appearance.addWidget(self.interval)
         prefs.addStretch()
 
-        info = self.newpage("О приложении", "Void Shutdown 1.0")
+        info = self.newpage("О приложении", "Void Shutdown 1.1")
         c = self.newcard(info, "Локальное приложение")
         c.addWidget(self.text("Прогресс определяется по манифестам Steam. Это экспериментальный метод, а не официальный API Steam."))
         c.addWidget(self.text("Другие игровые лаунчеры пока не поддерживаются. Перед включением выключения проверь работу с реальной загрузкой."))
+        project = self.newcard(info, "Проект и разработчик")
+        project.addWidget(self.text("Kalpak778 · Windows 10/11 · Python / Qt"))
+        project.addWidget(self.text("Все проверки выполняются локально. Steam Beta: подтверждение установки и отменяемый отсчёт."))
+        for title, url in [("Исходный код", "https://github.com/Kalpak778/Void-Shutdown"), ("Релизы и обновления", "https://github.com/Kalpak778/Void-Shutdown/releases"), ("Сообщить об ошибке", "https://github.com/Kalpak778/Void-Shutdown/issues")]:
+            button = QPushButton(title)
+            button.clicked.connect(lambda checked=False, u=url: __import__("webbrowser").open(u))
+            project.addWidget(button)
         info.addStretch()
         self.show_page(0)
 
@@ -369,19 +440,23 @@ class Window(QMainWindow):
         self.activateWindow()
 
     def notify(self, msg):
-        if self.tray:
+        if self.tray and self.notifications.isChecked():
             self.tray.showMessage("Void Shutdown", msg)
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
         for i, button in enumerate(self.nav):
             button.setChecked(i == index)
+        if hasattr(self, "motion") and not self.motion.isChecked():
+            return
+        if hasattr(self, "fade"):
+            self.fade.stop()
         widget = self.pages.currentWidget()
         effect = QGraphicsOpacityEffect(widget)
         widget.setGraphicsEffect(effect)
         self.fade = QPropertyAnimation(effect, b"opacity", self)
-        self.fade.setDuration(250)
-        self.fade.setStartValue(0.4)
+        self.fade.setDuration(330)
+        self.fade.setStartValue(0.15)
         self.fade.setEndValue(1.0)
         self.fade.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.fade.start()
@@ -393,10 +468,13 @@ class Window(QMainWindow):
 
     def display_progress(self, pct):
         self.anim.stop()
+        if not self.motion.isChecked():
+            self.bar.setValue(int(10 * (pct or 0)))
         self.percent.setText("—" if pct is None else f"{pct:.1f}%")
         self.anim.setStartValue(self.bar.value())
         self.anim.setEndValue(int(10 * (pct or 0)))
-        self.anim.start()
+        if self.motion.isChecked():
+            self.anim.start()
 
     def cancel(self):
         self.active = False
@@ -455,9 +533,14 @@ class Window(QMainWindow):
         self.worker = worker
         generation = self.generation
         worker.completed.connect(lambda games, running, err, gen=generation: self.received(games, running, err, gen))
-        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: self.clear_worker(worker))
         worker.start()
-        self.next_poll = time.monotonic() + 2.5
+        self.next_poll = time.monotonic() + self.interval.value()
+
+    def clear_worker(self, worker):
+        if self.worker is worker:
+            self.worker = None
+        worker.deleteLater()
 
     def received(self, games, running, err, generation):
         if generation != self.generation or not self.active or self.mode != "steam":
@@ -496,6 +579,8 @@ class Window(QMainWindow):
                 self.log_event("Завершение сброшено из-за изменения состояния")
             self.armed = False
             self.deadline = None
+        elif self.armed and self.deadline is not None and now >= self.deadline:
+            self.finish()
         elif not self.armed:
             self.armed = True
             self.deadline = now + self.delay.value()
@@ -511,7 +596,7 @@ class Window(QMainWindow):
         if self.deadline is not None:
             seconds = max(0, int(self.deadline - now + 0.99))
             self.status.setText(f"До действия: {seconds} сек. · Можно отменить")
-            if seconds == 0 and self.armed:
+            if seconds == 0 and self.armed and self.mode == "timer":
                 self.finish()
 
     def finish(self):
@@ -534,7 +619,7 @@ class Window(QMainWindow):
             if self.tray:
                 self.tray.hide()
             event.accept()
-        elif self.active and self.tray:
+        elif self.active and self.tray and self.minimize_tray.isChecked():
             event.ignore()
             self.hide()
             self.notify("Мониторинг продолжает работать в трее")
