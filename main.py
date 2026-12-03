@@ -8,12 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
-from PySide6.QtCore import QThread, Signal, QTimer, QVariantAnimation, QEasingCurve, QPropertyAnimation, QSettings, Qt
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QThread, Signal, QTimer, QVariantAnimation, QEasingCurve, QPropertyAnimation, QSettings, Qt, QUrl
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
     QLabel, QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QSpinBox, QStackedWidget, QSystemTrayIcon, QMenu, QVBoxLayout, QWidget
+    QSpinBox, QScrollArea, QStackedWidget, QSystemTrayIcon, QMenu, QVBoxLayout, QWidget
 )
 
 ACTIONS = ("Выключить ПК", "Перезагрузить", "Сон", "Гибернация", "Уведомление")
@@ -146,6 +146,13 @@ class ScanWorker(QThread):
 STYLE = """
 QWidget, QMainWindow { background:#0e1019; color:#f1efff; font-family:'Segoe UI'; font-size:14px; }
 QLabel { background:transparent; }
+QScrollArea { border:0; background:transparent; }
+QScrollBar:vertical { width:9px; background:transparent; }
+QScrollBar::handle:vertical { background:#747c93; border-radius:4px; min-height:25px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QCheckBox { background:transparent; }
+QSpinBox::up-button, QSpinBox::down-button { width:22px; border:0; }
+QComboBox::drop-down { border:0; width:26px; }
 QFrame#titlebar { background:#0e1019; border-bottom:1px solid #2b3048; }
 QPushButton#windowButton { padding:0; border:0; background:transparent; font-size:18px; }
 QPushButton#windowButton:hover { background:#383e58; }
@@ -182,8 +189,8 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Void Shutdown")
-        self.resize(1120, 870)
-        self.setMinimumSize(900, 820)
+        self.resize(1080, 800)
+        self.setMinimumSize(850, 620)
         self.setStyleSheet(STYLE)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.settings = QSettings("Void", "Void Shutdown")
@@ -203,6 +210,50 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(250)
         self.log_event("Программа запущена. Тестовый режим включён.")
+
+    def keep_awake(self, enabled):
+        if os.name == "nt":
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (1 if enabled else 0))
+
+    def autorun_enabled(self):
+        if os.name != "nt":
+            return False
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+                return bool(winreg.QueryValueEx(key, "VoidShutdown")[0])
+        except OSError:
+            return False
+
+    def set_autorun(self, enabled):
+        if os.name != "nt" or not getattr(sys, "frozen", False):
+            return
+        import winreg
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+                if enabled:
+                    winreg.SetValueEx(key, "VoidShutdown", 0, winreg.REG_SZ, '"' + sys.executable + '"')
+                else:
+                    try:
+                        winreg.DeleteValue(key, "VoidShutdown")
+                    except FileNotFoundError:
+                        pass
+        except OSError as exc:
+            QMessageBox.warning(self, "Автозапуск", str(exc))
+            self.autorun.blockSignals(True)
+            self.autorun.setChecked(self.autorun_enabled())
+            self.autorun.blockSignals(False)
+
+    def reset_preferences(self):
+        self.theme.setCurrentText("Midnight")
+        self.motion.setChecked(True)
+        self.notifications.setChecked(True)
+        self.minimize_tray.setChecked(True)
+        self.awake.setChecked(True)
+        self.interval.setValue(3)
+        self.confirm.setValue(90)
+        self.delay.setValue(60)
+        self.dry.setChecked(True)
 
     def toggle_max(self):
         self.showNormal() if self.isMaximized() else self.showMaximized()
@@ -238,7 +289,11 @@ class Window(QMainWindow):
         layout.setSpacing(17)
         layout.addWidget(self.text(title, "heading"))
         layout.addWidget(self.text(subtitle))
-        self.pages.addWidget(p)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(p)
+        self.pages.addWidget(scroll)
         return layout
 
     def newcard(self, parent, heading=None):
@@ -373,6 +428,9 @@ class Window(QMainWindow):
         activity = self.newpage("Активность", "События текущего сеанса")
         self.events = QListWidget()
         activity.addWidget(self.events, 1)
+        clear = QPushButton("Очистить журнал")
+        clear.clicked.connect(self.events.clear)
+        activity.addWidget(clear)
 
         prefs = self.newpage("Настройки", "Дополнительные меры безопасности")
         c = self.newcard(prefs, "Подтверждение окончания установки")
@@ -404,6 +462,21 @@ class Window(QMainWindow):
         self.interval.valueChanged.connect(lambda v: self.settings.setValue("interval", v))
         appearance.addWidget(self.text("Интервал мониторинга"))
         appearance.addWidget(self.interval)
+        system = self.newcard(prefs, "Система")
+        self.awake = QCheckBox("Не давать компьютеру уснуть во время задачи")
+        self.awake.setChecked(self.settings.value("awake", True, type=bool))
+        self.awake.toggled.connect(lambda v: self.settings.setValue("awake", v))
+        self.awake.toggled.connect(lambda v: self.keep_awake(self.active and v))
+        system.addWidget(self.awake)
+        self.autorun = QCheckBox("Запускать вместе с Windows")
+        self.autorun.setEnabled(os.name == "nt" and getattr(sys, "frozen", False))
+        self.autorun.setChecked(self.autorun_enabled())
+        self.autorun.toggled.connect(self.set_autorun)
+        system.addWidget(self.autorun)
+        system.addWidget(self.text("Автозапуск открывает приложение, но не запускает выключение автоматически."))
+        reset = QPushButton("Сбросить оформление и настройки")
+        reset.clicked.connect(self.reset_preferences)
+        system.addWidget(reset)
         prefs.addStretch()
 
         info = self.newpage("О приложении", "Void Shutdown 1.1")
@@ -422,6 +495,7 @@ class Window(QMainWindow):
         star = QPushButton("Открыть проект на GitHub")
         star.clicked.connect(lambda: __import__("webbrowser").open("https://github.com/Kalpak778/Void-Shutdown"))
         support.addWidget(star)
+        project.addWidget(self.text("Что нового в 1.1: темы, собственная панель окна, телеметрия, настройки питания и автозапуска."))
         info.addStretch()
         self.show_page(0)
 
@@ -477,6 +551,7 @@ class Window(QMainWindow):
         self.fade.setStartValue(0.15)
         self.fade.setEndValue(1.0)
         self.fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.fade.finished.connect(lambda: effect.setOpacity(1.0))
         self.fade.start()
 
     def log_event(self, message):
@@ -495,6 +570,7 @@ class Window(QMainWindow):
             self.anim.start()
 
     def cancel(self):
+        self.keep_awake(False)
         self.active = False
         self.generation += 1
         self.mode = None
@@ -518,6 +594,7 @@ class Window(QMainWindow):
                 return False
         self.cancel()
         self.active = True
+        self.keep_awake(self.awake.isChecked())
         self.mode = mode
         self.chosen = self.action.currentText()
         self.test_mode = self.dry.isChecked()
@@ -657,6 +734,7 @@ class Window(QMainWindow):
             self.hide()
             self.notify("Мониторинг продолжает работать в трее")
         else:
+            self.cancel()
             self.save()
             if self.tray:
                 self.tray.hide()
@@ -670,6 +748,8 @@ class Window(QMainWindow):
     def quit(self):
         self._exiting = True
         self.cancel()
+        if self.worker and self.worker.isRunning():
+            self.worker.wait()
         self.close()
         QApplication.quit()
 
