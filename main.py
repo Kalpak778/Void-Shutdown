@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
-from PySide6.QtCore import QThread, Signal, QTimer, QVariantAnimation, QEasingCurve, QPropertyAnimation, QSettings, Qt, QUrl
+from PySide6.QtCore import QByteArray, Slot, QSize, QThread, Signal, QTimer, QVariantAnimation, QEasingCurve, QPropertyAnimation, QSettings, Qt, QUrl
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
@@ -185,6 +186,23 @@ QListWidget::item { padding:8px; }
 """
 
 
+def nav_icon(index, color="#a99bcf"):
+    paths = [
+        '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+        '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+        '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
+        '<circle cx="12" cy="12" r="3"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4M5 5l3 3m8 8 3 3M5 19l3-3m8-8 3-3"/>',
+        '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v1"/>'
+    ]
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.7" stroke-linecap="round">{paths[index]}</svg>'
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    QSvgRenderer(QByteArray(svg.encode())).render(painter)
+    painter.end()
+    return QIcon(pix)
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -340,8 +358,10 @@ class Window(QMainWindow):
         s.addSpacing(30)
         self.pages = QStackedWidget()
         self.nav = []
-        for index, title in enumerate(("▦  Обзор", "◷  Таймер", "≡  Активность", "⚙  Настройки", "ⓘ  О приложении")):
+        for index, title in enumerate(("Обзор", "Таймер", "Активность", "Настройки", "О приложении")):
             button = QPushButton(title, objectName="nav")
+            button.setIcon(nav_icon(index))
+            button.setIconSize(QSize(20, 20))
             button.setCheckable(True)
             button.clicked.connect(lambda checked=False, i=index: self.show_page(i))
             s.addWidget(button)
@@ -368,7 +388,7 @@ class Window(QMainWindow):
         self.detail = self.text("Процент — скачивание, не полная установка")
         card.addWidget(self.detail)
         self.anim = QVariantAnimation(self)
-        self.anim.setDuration(480)
+        self.anim.setDuration(650)
         self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.anim.valueChanged.connect(lambda v: self.bar.setValue(int(v)))
 
@@ -550,8 +570,7 @@ class Window(QMainWindow):
         self.fade.setDuration(330)
         self.fade.setStartValue(0.15)
         self.fade.setEndValue(1.0)
-        self.fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.fade.finished.connect(lambda: effect.setOpacity(1.0))
+        self.fade.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.fade.start()
 
     def log_event(self, message):
@@ -625,15 +644,28 @@ class Window(QMainWindow):
             self.log_event("Запущен ручной таймер")
 
     def poll(self):
-        if self.worker and self.worker.isRunning():
+        if self.worker is not None:
             return
         worker = ScanWorker(self.root, self)
         self.worker = worker
         generation = self.generation
-        worker.completed.connect(lambda games, running, err, gen=generation: self.received(games, running, err, gen))
-        worker.finished.connect(lambda: self.clear_worker(worker))
+        worker.generation = generation
+        worker.completed.connect(self.receive_worker, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(self.worker_finished, Qt.ConnectionType.QueuedConnection)
         worker.start()
         self.next_poll = time.monotonic() + self.interval.value()
+
+    @Slot(object, bool, object)
+    def receive_worker(self, games, running, err):
+        worker = self.sender()
+        if worker is not None:
+            self.received(games, running, err, worker.generation)
+
+    @Slot()
+    def worker_finished(self):
+        worker = self.sender()
+        if worker is not None:
+            self.clear_worker(worker)
 
     def clear_worker(self, worker):
         if self.worker is worker:
@@ -735,6 +767,8 @@ class Window(QMainWindow):
             self.notify("Мониторинг продолжает работать в трее")
         else:
             self.cancel()
+            if self.worker and self.worker.isRunning():
+                self.worker.wait()
             self.save()
             if self.tray:
                 self.tray.hide()
